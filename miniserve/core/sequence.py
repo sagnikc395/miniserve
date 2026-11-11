@@ -19,8 +19,10 @@ class Request:
         self.request_id = request_id
         self.prompt_len = len(prompt_ids)
 
-        # prompt + generated so far
+        # prompt + generated so far, and the generated tail on its own so
+        # nothing has to slice it out per token
         self.token_ids = list(prompt_ids)
+        self.output_ids: list[int] = []
         self.params = params
 
         # computed till now ie written in prefill
@@ -47,6 +49,9 @@ class Request:
         return len(self.token_ids)
 
     @property
-    def output_ids(self):
-        # return everything after the prompt of what we generated
-        return self.token_ids[self.prompt_len :]
+    def num_output_tokens(self):
+        return len(self.output_ids)
+
+    def append_token(self, token: int):
+        self.token_ids.append(token)
+        self.output_ids.append(token)

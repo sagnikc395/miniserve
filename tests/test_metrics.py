@@ -82,7 +82,7 @@ def test_lifecycle_admit_preempt_readmit_tokens_finish(clock):
 
     m = EngineMetrics()
     t1 = time.perf_counter()
-    req.token_ids.append(7)  # the engine appends before it observes
+    req.append_token(7)  # the engine appends before it observes
     m.observe_first_token(req, t1)
     assert req.first_token == t1 == admit + clock["tick"]
     assert m.queue_time.sum == pytest.approx(queue)
@@ -90,7 +90,7 @@ def test_lifecycle_admit_preempt_readmit_tokens_finish(clock):
 
     # three committed tokens total -> two ITL gaps
     for _ in range(2):
-        req.token_ids.append(8)
+        req.append_token(8)
         m.observe_next_token(req, time.perf_counter())
     assert m.inter_token_latency.sum == pytest.approx(2 * clock["tick"])
 

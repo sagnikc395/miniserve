@@ -2,26 +2,39 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from miniserve.model.quant import Linear
+
 
 class RMSNorm(nn.Module):
+    """RMSNorm on top of `F.rms_norm`.
+
+    The hand-written version (upcast, pow, mean, rsqrt, two muls, downcast) is
+    eight kernels; `F.rms_norm` is one fused kernel on MPS and CUDA and gives
+    the same result bit for bit in fp16 (docs/V2.md section 4, P6).
+    """
+
     def __init__(self, dim, eps):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        self.dim = (dim,)
 
     def forward(self, x):
-        xf = x.float()
-        return (
-            xf
-            * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-            * (self.weight.float())
-        ).to(x.dtype)
+        return F.rms_norm(x, self.dim, self.weight.to(x.dtype), self.eps)
 
 
 def rotary(x, cos, sin):
-    x1, x2 = x.float().chunk(2, dim=-1)
-    cos, sin = cos[:, None], sin[:, None]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).to(x.dtype)
+    """Rotate `x` ([T, H, D]) by the per-token `cos`/`sin` tables ([T, D]).
+
+    The tables are stored already duplicated across both halves of the head
+    dimension, so this is the `rotate_half` form: two muls and one add over
+    the full head instead of four muls, two adds and a `cat` over halves.
+    Computed in fp32, then cast back, same numerics as before.
+    """
+    xf = x.float()
+    x1, x2 = xf.chunk(2, dim=-1)
+    rotated = torch.cat([-x2, x1], -1)
+    return (xf * cos[:, None] + rotated * sin[:, None]).to(x.dtype)
 
 
 def add_rmsnorm(norm, x, residual):
@@ -51,12 +64,14 @@ class MLP(nn.Module):
     matches the key layout the loader already understands.
     """
 
-    def __init__(self, hidden_size, intermediate_size, act="silu"):
+    def __init__(self, hidden_size, intermediate_size, act="silu", quant=None):
         super().__init__()
         self.intermediate_size = intermediate_size
         self.gate_up_sizes = [intermediate_size, intermediate_size]
-        self.gate_up_proj = nn.Linear(hidden_size, 2 * intermediate_size, bias=False)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.gate_up_proj = Linear(
+            hidden_size, 2 * intermediate_size, bias=False, quant=quant
+        )
+        self.down_proj = Linear(intermediate_size, hidden_size, bias=False, quant=quant)
         self.act = _activation(act)
 
     def forward(self, x):
@@ -69,10 +84,12 @@ class MoE(nn.Module):
 
     This is deliberately the simple path: route each token independently and
     run only the selected experts. It is slow compared to a grouped GEMM, but
-    it is correct and keeps the loader's per-expert tensor interface.
+    it is correct and keeps the loader's per-expert tensor interface. Expert
+    weights stay in the model dtype: weight-only quantization only covers the
+    `Linear` layers.
     """
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, quant=None):
         super().__init__()
         self.hidden_size = cfg.hidden_size
         self.intermediate_size = getattr(
@@ -95,7 +112,7 @@ class MoE(nn.Module):
         shared = getattr(cfg, "shared_expert_intermediate_size", 0) or 0
         if shared:
             self.shared_expert = MLP(
-                self.hidden_size, shared, getattr(cfg, "hidden_act", "silu")
+                self.hidden_size, shared, getattr(cfg, "hidden_act", "silu"), quant
             )
             self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False)
         else:
@@ -147,23 +164,24 @@ class MoE(nn.Module):
         return out
 
 
-def build_mlp(cfg):
+def build_mlp(cfg, quant=None):
     if getattr(cfg, "num_experts", 0):
-        return MoE(cfg)
+        return MoE(cfg, quant)
     return MLP(
         cfg.hidden_size,
         cfg.intermediate_size,
         getattr(cfg, "hidden_act", "silu"),
+        quant,
     )
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, cfg, layer_idx, attn_fn):
+    def __init__(self, cfg, layer_idx, attn_fn, quant=None, compile_chains=False):
         super().__init__()
         from miniserve.model.attention import Attention
 
-        self.self_attn = Attention(cfg, layer_idx, attn_fn)
-        self.mlp = build_mlp(cfg)
+        self.self_attn = Attention(cfg, layer_idx, attn_fn, quant, compile_chains)
+        self.mlp = build_mlp(cfg, quant)
         eps = getattr(cfg, "rms_norm_eps", 1e-6)
         self.input_layernorm = RMSNorm(cfg.hidden_size, eps)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps)

@@ -1,13 +1,45 @@
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from miniserve.attention.backends import AttentionFn
 from miniserve.attention.forward_context import get_attn_metadata
 from miniserve.model.layers import RMSNorm, rotary
+from miniserve.model.quant import Linear
+
+
+def _qk_prep(q, k, q_norm_w, k_norm_w, eps, cos, sin):
+    """Per-head RMSNorm (Qwen3) on q and k, then rotary on both.
+
+    Kept as one free function so it can be handed to `torch.compile` as a
+    unit: on MPS the inductor backend fuses this chain into a few Metal
+    kernels (measured 149 us -> 30 us per layer for one token, 1072 -> 343 us
+    for a 512-token chunk).
+    """
+    if q_norm_w is not None:
+        q = F.rms_norm(q, (q.shape[-1],), q_norm_w.to(q.dtype), eps)
+        k = F.rms_norm(k, (k.shape[-1],), k_norm_w.to(k.dtype), eps)
+    return rotary(q, cos, sin), rotary(k, cos, sin)
+
+
+_compiled_qk_prep = None
+
+
+def qk_prep_fn(compile_chains: bool):
+    global _compiled_qk_prep
+    if not compile_chains:
+        return _qk_prep
+    if _compiled_qk_prep is None:
+        # dynamic=True: the packed token count changes every step, and a
+        # recompile per shape would cost more than the fusion saves
+        _compiled_qk_prep = torch.compile(_qk_prep, dynamic=True)
+    return _compiled_qk_prep
 
 
 class Attention(nn.Module):
-    def __init__(self, cfg, layer_idx: int, attn_fn: AttentionFn):
+    def __init__(
+        self, cfg, layer_idx: int, attn_fn: AttentionFn, quant=None, compile_chains=False
+    ):
         super().__init__()
         self.H = cfg.num_attention_heads
         self.Hkv = getattr(cfg, "num_key_value_heads", None) or self.H
@@ -23,21 +55,24 @@ class Attention(nn.Module):
         # q, k and v live in one projection so the forward pass has a single
         # matmul. The loader writes each checkpoint projection into its slice.
         self.qkv_sizes = [self.H * self.D, self.Hkv * self.D, self.Hkv * self.D]
-        self.qkv_proj = nn.Linear(cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias)
+        self.qkv_proj = Linear(
+            cfg.hidden_size, sum(self.qkv_sizes), bias=qkv_bias, quant=quant
+        )
         if qkv_bias:
             # some checkpoints only carry q/v bias; the unused k slice must not
             # stay at the random init value
             with torch.no_grad():
                 self.qkv_proj.bias.zero_()
 
-        self.o_proj = nn.Linear(self.H * self.D, cfg.hidden_size, bias=False)
+        self.o_proj = Linear(self.H * self.D, cfg.hidden_size, bias=False, quant=quant)
 
+        self.eps = getattr(cfg, "rms_norm_eps", 1e-6)
         self.qk_norm = model_type.startswith("qwen3")
         if self.qk_norm:
-            eps = getattr(cfg, "rms_norm_eps", 1e-6)
-            self.q_norm = RMSNorm(self.D, eps)
-            self.k_norm = RMSNorm(self.D, eps)
+            self.q_norm = RMSNorm(self.D, self.eps)
+            self.k_norm = RMSNorm(self.D, self.eps)
 
+        self.prep = qk_prep_fn(compile_chains)
         self.layer_idx = layer_idx
         self.attn_fn = attn_fn
         # [2, num_blocks, block_size, Hkv, D]; allocated by ModelRunner
@@ -54,11 +89,9 @@ class Attention(nn.Module):
         v = v.view(T, self.Hkv, self.D)
 
         if self.qk_norm:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
-
-        q = rotary(q, cos, sin)
-        k = rotary(k, cos, sin)
+            q, k = self.prep(q, k, self.q_norm.weight, self.k_norm.weight, self.eps, cos, sin)
+        else:
+            q, k = self.prep(q, k, None, None, self.eps, cos, sin)
 
         meta = get_attn_metadata()
 

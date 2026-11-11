@@ -33,6 +33,8 @@ def _config(**kw) -> EngineConfig:
         block_size=kw["block_size"],
         enable_prefix_caching=kw["prefix_caching"],
         use_cuda_graphs=kw["cuda_graphs"],
+        quantization=kw["quantization"],
+        decode_backend="compiled" if kw["compile"] else "eager",
     )
 
 
@@ -68,6 +70,22 @@ def _common_options(fn):
             show_default=True,
         ),
         click.option("--cuda-graphs/--no-cuda-graphs", default=False),
+        click.option(
+            "--quantization",
+            "-q",
+            envvar="MINISERVE_QUANTIZATION",
+            type=click.Choice(["none", "int8"]),
+            default="none",
+            show_default=True,
+            help="Weight-only quantization of the linear layers.",
+        ),
+        click.option(
+            "--compile/--no-compile",
+            envvar="MINISERVE_COMPILE",
+            default=False,
+            show_default=True,
+            help="torch.compile the per-layer norm + rotary chains.",
+        ),
     ]
     for option in reversed(options):
         fn = option(fn)
@@ -99,7 +117,9 @@ def serve(**kwargs):
 
     click.echo(
         f"[miniserve] serving {cfg.model} on http://{kwargs['host']}:"
-        f"{kwargs['port']} ({cfg.device}, {cfg.attention_backend})"
+        f"{kwargs['port']} ({cfg.device}, {cfg.attention_backend}, "
+        f"{str(cfg.dtype).removeprefix('torch.')}, quant={cfg.quantization}, "
+        f"{cfg.decode_backend})"
     )
     uvicorn.run(
         create_app(cfg),

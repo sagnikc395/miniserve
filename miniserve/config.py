@@ -16,8 +16,11 @@ class EngineConfig:
 
     max_model_len: int = 4096
     attention_backend: Literal["auto", "sdpa", "torch", "flash_attn"] = "auto"
-    kv_layout: Literal["dense_slots", "paged"] = "paged"
-    decode_backend: Literal["eager", "compiled", "metal"] = "eager"
+    # "compiled" hands the per-layer norm + rotary chain to torch.compile
+    # (kernel fusion; there is no graph replay on MPS, see docs/MPS.md)
+    decode_backend: Literal["eager", "compiled"] = "eager"
+    # weight-only quantization of every Linear: "none" or "int8"
+    quantization: Literal["none", "int8"] = "none"
     block_size: int = 16
 
     max_num_seqs: int = 16
@@ -32,13 +35,23 @@ class EngineConfig:
         self.device = resolve_device(str(self.device))
 
         if self.dtype is None:
-            if self.device.type == "mps":
-                # A good compatibility default on Apple Silicon.
-                self.dtype = torch.float16
-            elif self.device.type == "cuda":
-                self.dtype = torch.bfloat16
-            else:
+            if self.device.type == "cpu":
                 self.dtype = torch.float32
+            else:
+                # follow the checkpoint: Qwen ships bf16, and bf16 and fp16
+                # run at the same speed on MPS and CUDA. fp16 would overflow
+                # the activations of the larger Qwen2.5 models.
+                from miniserve.model.loader import checkpoint_dtype
+
+                saved = checkpoint_dtype(self.model)
+                if saved in (torch.float16, torch.bfloat16):
+                    self.dtype = saved
+                else:
+                    self.dtype = (
+                        torch.bfloat16 if self.device.type == "cuda" else torch.float16
+                    )
+        elif isinstance(self.dtype, str):
+            self.dtype = getattr(torch, self.dtype)
 
         if self.attention_backend == "auto":
             # SDPA is the fast path on both CUDA and MPS. The torch reference
@@ -55,6 +68,9 @@ class EngineConfig:
             # the reference backend has a Python loop per request, so there is
             # nothing stable to capture
             self.use_cuda_graphs = False
+
+        if self.quantization not in ("none", "int8"):
+            raise ValueError(f"unknown quantization {self.quantization!r}")
 
         if self.max_num_batched_tokens < self.max_num_seqs:
             raise ValueError(

@@ -22,6 +22,8 @@ def config_from_settings(settings: Settings) -> EngineConfig:
         gpu_memory_utilization=settings.gpu_memory_utilization,
         enable_prefix_caching=settings.enable_prefix_caching,
         use_cuda_graphs=settings.use_cuda_graphs,
+        quantization=settings.quantization,
+        decode_backend="compiled" if settings.compile else "eager",
     )
 
 

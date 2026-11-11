@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+
 import torch
 
 
@@ -38,3 +39,20 @@ class AttnMetadata:
     # per request kv_len on host , not prefix summed
     # seq_lens_cpu[i] = cu_seqlens_k[i+1] - cu_seqlens_k[i]
     seq_lens_cpu: list[int]
+
+    # the rows whose query length is exactly 1 (decode), and the rest, as
+    # host lists; computed once per step so the backend does no per-layer work
+    decode_rows: list[int] | None = None
+    prefill_rows: list[int] | None = None
+
+    # the decode rows' block tables as one flat index into the page pool,
+    # [len(decode_rows) * max_blocks], and the key-padding mask for the same
+    # rows, [len(decode_rows), 1, 1, max_blocks * block_size]. Both are built
+    # once per step by the runner and reused by every layer.
+    decode_block_index: torch.Tensor | None = None
+    decode_mask: torch.Tensor | None = None
+    decode_kv_len: int = 0
+
+    # packed-row index of each decode row's single query (only needed on a
+    # mixed step, when decode rows are interleaved with prefill chunks)
+    decode_q_index: torch.Tensor | None = None

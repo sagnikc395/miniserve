@@ -18,6 +18,8 @@ class Settings:
     block_size: int = 16
     enable_prefix_caching: bool = True
     use_cuda_graphs: bool = False
+    quantization: str = "none"
+    compile: bool = False
     log_level: str = "info"
 
     @classmethod
@@ -57,5 +59,7 @@ class Settings:
                 "MINISERVE_PREFIX_CACHING", cls.enable_prefix_caching
             ),
             use_cuda_graphs=flag("MINISERVE_CUDA_GRAPHS", cls.use_cuda_graphs),
+            quantization=env.get("MINISERVE_QUANTIZATION", cls.quantization),
+            compile=flag("MINISERVE_COMPILE", cls.compile),
             log_level=env.get("MINISERVE_LOG_LEVEL", cls.log_level),
         )

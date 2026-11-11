@@ -153,27 +153,24 @@ class Engine:
         if not batch:
             return []
 
-        tokens, logits = self.runner.run(batch)
+        # the runner only samples the rows whose prompt is complete this
+        # step: a chunked prefill that stops mid-prompt wrote its K/V and has
+        # no real next token, so it does not come back here at all
+        sampled, tokens, logits = self.runner.run(batch)
         # after run(): the sampler ends in .tolist(), which forced the sync, so
         # `now` reflects real GPU completion (docs/MONITORING.md §2)
         now = time.perf_counter()
 
         outputs = []
-        for i, (s, tok) in enumerate(zip(batch, tokens)):
-            req = s.req
-
-            # chunked prefill that stops mid-prompt: we wrote k/v for those
-            # tokens, but the last position is not the next output token, so
-            # discard the sample
-            if not s.completes_prompt:
-                continue
+        for row, (i, tok) in enumerate(zip(sampled, tokens)):
+            req = batch[i].req
 
             if req.params.return_logprobs:
-                lp = torch.log_softmax(logits[i].float(), dim=-1)
+                lp = torch.log_softmax(logits[row].float(), dim=-1)
                 req.logprobs.append(lp.cpu())
 
-            req.token_ids.append(tok)
-            n_out = len(req.output_ids)
+            req.append_token(tok)
+            n_out = req.num_output_tokens
 
             if req.first_token is None:
                 self.m.observe_first_token(req, now)
@@ -189,11 +186,14 @@ class Engine:
             delta = self.detok[req.request_id].update(req.output_ids, req.finished)
             self.num_generated_tokens += 1
 
+            # `token_ids` is the request's own output list, not a copy: copying
+            # it per token is quadratic over a long response (docs/V2.md P9).
+            # Consumers read it; they must not mutate it.
             out = Output(
                 request_id=req.request_id,
                 text=self.detok[req.request_id].text,
                 delta=delta,
-                token_ids=list(req.output_ids),
+                token_ids=req.output_ids,
                 finished=req.finished,
                 finish_reason=req.finish_reason,
                 num_prompt_tokens=req.prompt_len,
