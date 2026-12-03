@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from miniserve.sampling import SamplingParams
 
@@ -31,6 +31,8 @@ class ChatCompletionRequest(BaseModel):
     top_k: int | None = None
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
+    max_thinking_tokens: int | None = Field(default=None, ge=0)
+    trace: bool = False
     stream: bool = False
     stream_options: StreamOptions | None = None
     stop: str | list[str] | None = None
@@ -121,4 +123,6 @@ def build_sampling_params(
         top_k=int(top_k),
         max_tokens=int(max_tokens),
         ignore_eos=bool(request.ignore_eos),
+        max_thinking_tokens=getattr(request, "max_thinking_tokens", None),
+        trace=getattr(request, "trace", False),
     )

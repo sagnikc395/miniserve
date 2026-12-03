@@ -5,7 +5,6 @@ three series Prometheus expects from the text format:
 `<name>_bucket{le="..."}` (cumulative!), `<name>_sum`, `<name>_count`.
 """
 
-import time
 from bisect import bisect_left
 
 # Bucket edges are fixed at import and cannot be changed retroactively, so err
@@ -48,6 +47,8 @@ class EngineMetrics:
 
         # finish_reason -> count, exported as label values
         self.finished: dict[str, int] = {}
+        self.reasoning_tokens = 0
+        self.thinking_exits: dict[str, int] = {}
 
     def observe_first_token(self, req, now: float) -> None:
         req.first_token = req.last_token = now
@@ -71,7 +72,13 @@ class EngineMetrics:
         self.finished[reason] = self.finished.get(reason, 0) + 1
 
     def render(self, label: str) -> list[str]:
-        lines = []
+        lines = [
+            "# TYPE miniserve_reasoning_tokens_total counter",
+            f"miniserve_reasoning_tokens_total{label} {self.reasoning_tokens}",
+            "# TYPE miniserve_thinking_exits_total counter",
+        ]
+        for reason, count in self.thinking_exits.copy().items():
+            lines.append(f'miniserve_thinking_exits_total{label[:-1]},reason="{reason}"}} {count}')
         for name, hist in (
             ("miniserve_request_queue_time_seconds", self.queue_time),
             ("miniserve_time_to_first_token_seconds", self.time_to_first_token),

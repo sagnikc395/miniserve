@@ -1,3 +1,10 @@
+# Speculative decoding
+
+The current implementation supports single-layer EAGLE-3 through
+`--eagle-model`. See the [recorded demo](../output/issues/05-eagle.txt) for
+target-token parity, acceptance, and timing. The design notes below describe
+the original implementation plan.
+
 Yes, and the architecture you're building is a good fit for it, as long as you leave a few seams in place now. Speculative decoding (Leviathan et al., "Fast Inference from Transformers via Speculative Decoding", ICML 2023) works by proposing k draft tokens cheaply, then running the target model once over `[last_token, d1 ... dk]` and keeping the longest accepted prefix plus one corrected token. On MPS this pays off well: decode is memory-bandwidth bound, so verifying k+1 tokens costs roughly the same as decoding 1, because the weight reads dominate.
 
 ## What already works

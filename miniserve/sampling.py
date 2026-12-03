@@ -12,3 +12,5 @@ class SamplingParams:
     # testing
     forced_token_ids: list[int] | None = None  # teacher forcing to compare log probs
     return_logprobs: bool = False
+    max_thinking_tokens: int | None = None
+    trace: bool = False

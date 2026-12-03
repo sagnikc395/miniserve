@@ -33,10 +33,17 @@ def load_paged_sdpa() -> AttentionFn:
     return paged_sdpa_attention()
 
 
+def load_metal() -> AttentionFn:
+    from miniserve.attention.metal import metal_attention
+
+    return metal_attention()
+
+
 ATTENTION_BACKENDS: dict[str, Callable[[], AttentionFn]] = {
     # "flash_attn": load_flash_attn,
     "torch": load_torch_ref,
     "sdpa": load_paged_sdpa,
+    "metal": load_metal,
 }
 
 

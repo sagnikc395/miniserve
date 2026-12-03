@@ -17,7 +17,7 @@ out of the tree.
 ```bash
 uv venv                  # create the virtual env
 uv sync                  # install dependencies
-uv run main.py --help    # serve | generate | bench | attn-demo | kv-demo
+uv run main.py --help    # serve | gateway | generate | bench | attn-demo | kv-demo
 ```
 
 `serve`, `generate` and `bench` share the engine flags:
@@ -31,7 +31,9 @@ uv run main.py --help    # serve | generate | bench | attn-demo | kv-demo
 | `--max-num-seqs` | `16` | requests the scheduler keeps running at once |
 | `--max-num-batched-tokens` | `1024` | per-step token budget that drives chunked prefill |
 | `--gpu-memory-utilization` | `0.60` | share of device memory the KV cache may take |
-| `--attention-backend` | `auto` | `sdpa`, `torch` (reference), or `flash_attn` (falls back to sdpa) |
+| `--attention-backend` | `auto` | `sdpa`, `torch` (reference), `metal` (MPS decode), or `flash_attn` (falls back to SDPA) |
+| `--eagle-model` | unset | compatible single-layer Llama EAGLE-3 checkpoint |
+| `--eagle-tokens` | `3` | maximum draft tokens verified per request per step |
 | `--block-size` | `16` | tokens per KV page |
 | `--prefix-caching / --no-prefix-caching` | on | reuse pages across requests sharing a prefix |
 | `--cuda-graphs / --no-cuda-graphs` | off | CUDA only, ignored elsewhere |
@@ -54,12 +56,40 @@ curl localhost:8000/v1/chat/completions -H 'content-type: application/json' -d '
 `/v1/completions`, `/v1/models`, `/health` and `/stats` are served too;
 `/metrics` exposes the same counters to Prometheus (see `docs/MONITORING.md`).
 
+Chat requests can set `max_thinking_tokens` for models with single-token
+`<think>` and `</think>` markers. Use `trace: true` to record per-token phase,
+log probability, entropy, timing, and forced tokens. Read a completed trace at
+`/v1/traces/{id}` using the completion ID. The server keeps the latest 128
+traces in memory and can also write each trace as NDJSON with `serve --trace-dir`.
+
+**gateway** — a token-aware reverse proxy for a private miniserve upstream.
+Set `MINISERVE_GATEWAY_TENANTS` to a JSON map of bearer keys to positive weights.
+
+```bash
+MINISERVE_GATEWAY_TENANTS='{"local-example-key":1}' uv run main.py gateway \
+  --upstream http://127.0.0.1:8000 --port 8001
+```
+
+Clients send their bearer key to the gateway. It reserves prompt and maximum
+completion tokens, refunds the difference on usage, orders queued requests by
+weighted virtual finish time, and sheds load at `--kv-limit`. Keep the upstream
+on a private interface so clients enter through the gateway.
+
 **generate** — one prompt, no server:
 
 ```bash
 uv run main.py generate -p "explain paged attention" --chat --max-tokens 128
 uv run main.py generate -p "2 + 2 =" --temperature 0.7 --top-p 0.9 --no-stream
 ```
+
+Use `--eagle-model Lichen-Creator/Qwen3-1.7B_eagle3` with
+`--model Qwen/Qwen3-1.7B` to enable EAGLE-3. Drafts are verified by the target
+model for both greedy and sampled requests. EAGLE mode currently disables
+prefix caching and CUDA graphs. Requests with a thinking budget, per-token
+tracing, or teacher forcing use standard decoding.
+
+See the [issue demo commands and outputs](output/issues/README.md) for real
+reasoning, gateway, Metal, and EAGLE-3 runs.
 
 ### Chat UI
 
@@ -83,7 +113,7 @@ With `--spawn` the server runs as a child process, its log goes to
 `$TMPDIR/miniserve-serve-<pid>.log`, and the ui waits on `/health` while the
 weights load. Keys: enter sends, escape stops the running generation, ctrl+r
 starts a fresh conversation, ctrl+c quits. The client needs `textual` and
-`httpx`, both in the dev group, so `uv sync` is enough.
+`httpx`, so `uv sync` is enough.
 
 ### Benchmarks
 

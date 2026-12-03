@@ -1,7 +1,5 @@
 """Shared test doubles: a tiny fake engine and paged-cache builders."""
 
-import torch
-
 from miniserve.config import EngineConfig
 from miniserve.engine.engine import Output
 
@@ -35,6 +33,7 @@ class FakeEngine:
             "top_k": -1,
         }
         self.requests = {}
+        self.max_model_len = self.cfg.max_model_len
 
     def stats(self):
         return {

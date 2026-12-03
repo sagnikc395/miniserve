@@ -28,6 +28,9 @@ def metrics(aeng: AsyncEngine = Depends(get_engine)) -> PlainTextResponse:
     }
 
     lines = []
+    if "draft_tokens" in s:
+        counters["miniserve_draft_tokens_total"] = s["draft_tokens"]
+        counters["miniserve_accepted_draft_tokens_total"] = s["accepted_draft_tokens"]
     for name, value in counters.items():
         lines.append(f"# TYPE {name} counter")
         lines.append(f"{name}{label} {value}")

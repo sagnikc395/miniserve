@@ -15,7 +15,7 @@ class EngineConfig:
     dtype: torch.dtype | None = None
 
     max_model_len: int = 4096
-    attention_backend: Literal["auto", "sdpa", "torch", "flash_attn"] = "auto"
+    attention_backend: Literal["auto", "sdpa", "torch", "flash_attn", "metal"] = "auto"
     # "compiled" hands the per-layer norm + rotary chain to torch.compile
     # (kernel fusion; there is no graph replay on MPS, see docs/MPS.md)
     decode_backend: Literal["eager", "compiled"] = "eager"
@@ -30,6 +30,9 @@ class EngineConfig:
     enable_prefix_caching: bool = True
     use_cuda_graphs: bool = False  # CUDA only
     seed: int = 0
+    trace_dir: str | None = None
+    eagle_model: str | None = None
+    eagle_tokens: int = 3
 
     def __post_init__(self):
         self.device = resolve_device(str(self.device))
@@ -62,6 +65,9 @@ class EngineConfig:
             warnings.warn("FlashAttention is not available in this build; using sdpa")
             self.attention_backend = "sdpa"
 
+        if self.attention_backend == "metal" and self.device.type != "mps":
+            raise ValueError("the Metal attention backend requires MPS")
+
         if self.device.type != "cuda":
             self.use_cuda_graphs = False
         elif self.attention_backend == "torch":
@@ -71,6 +77,13 @@ class EngineConfig:
 
         if self.quantization not in ("none", "int8"):
             raise ValueError(f"unknown quantization {self.quantization!r}")
+
+        if self.eagle_model:
+            if not 1 <= self.eagle_tokens < self.max_num_batched_tokens:
+                raise ValueError("EAGLE draft length must fit the step token budget")
+            # shortcut: independent prefix reuse needs lookahead-aware hashing for draft KV.
+            self.enable_prefix_caching = False
+            self.use_cuda_graphs = False
 
         if self.max_num_batched_tokens < self.max_num_seqs:
             raise ValueError(

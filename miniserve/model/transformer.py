@@ -60,12 +60,16 @@ class Model(nn.Module):
         self.register_buffer("cos", freqs.cos().float().to(device), persistent=False)
         self.register_buffer("sin", freqs.sin().float().to(device), persistent=False)
 
-    def forward(self, input_ids, positions):
+    def forward(self, input_ids, positions, aux_layers=()):
         cos, sin = self.cos[positions], self.sin[positions]
         x, residual = self.embed_tokens(input_ids), None
-        for layer in self.layers:
+        features = []
+        for i, layer in enumerate(self.layers):
+            if i in aux_layers:
+                features.append(x if residual is None else x + residual)
             x, residual = layer(x, residual, cos, sin)
-        return add_rmsnorm(self.norm, x, residual)[0]
+        out = add_rmsnorm(self.norm, x, residual)[0]
+        return (out, torch.cat(features, dim=-1)) if aux_layers else out
 
     def logits(self, hidden):
         if hasattr(self, "lm_head"):

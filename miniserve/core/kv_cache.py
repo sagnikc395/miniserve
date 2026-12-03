@@ -61,6 +61,13 @@ class KVCacheManager:
         return hits
 
     def allocate(self, req: Request, num_new_tokens: int, cached: list[int]) -> bool:
+        if not self.reserve(req, num_new_tokens, cached):
+            return False
+        total = req.num_computed_tokens + len(cached) * self.block_size + num_new_tokens
+        self.register_full_blocks(req, total)
+        return True
+
+    def reserve(self, req: Request, num_new_tokens: int, cached: list[int]) -> bool:
         # can assign our blocks to the page table
         # num_new_tokens = 1 (generally per decoding step)
         total = req.num_computed_tokens + len(cached) * self.block_size + num_new_tokens
@@ -98,8 +105,15 @@ class KVCacheManager:
             self.ref_cnt[b] = 1
             req.block_ids.append(b)
 
-        self.register_full_blocks(req, total)
         return True
+
+    def trim(self, req: Request):
+        needed = -(-req.num_computed_tokens // self.block_size)
+        while len(req.block_ids) > needed:
+            block = req.block_ids.pop()
+            self.ref_cnt[block] -= 1
+            if self.ref_cnt[block] == 0:
+                self.free[block] = None
 
     def register_full_blocks(self, req: Request, num_tokens: int):
         if not self.enable_caching:
