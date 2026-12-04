@@ -2,6 +2,7 @@ import time
 
 import torch
 
+from miniserve.engine.reasoning import Reasoning
 from miniserve.sampling import SamplingParams
 
 
@@ -43,6 +44,9 @@ class Request:
         self.logprobs: list[torch.Tensor] = []
         self.finished = False
         self.finish_reason: str | None = None
+        self.reasoning: Reasoning | None = None
+        self.trace: list[dict] | None = [] if params.trace else None
+        self.eagle_feature: torch.Tensor | None = None
 
     @property
     def num_tokens(self):

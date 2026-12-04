@@ -1,0 +1,8 @@
+{"check": "Metal decode vs SDPA", "batch": 2, "contexts": [1, 17], "dtype": "torch.float16", "max_abs_error": 0.0001220703125, "metal_us": 50.0, "sdpa_us": 177.2}
+{"check": "Metal decode vs SDPA", "batch": 2, "contexts": [93, 127], "dtype": "torch.float32", "max_abs_error": 2.980232238769531e-07, "metal_us": 154.2, "sdpa_us": 225.8}
+{"check": "Metal decode vs SDPA", "batch": 1, "contexts": [2048], "dtype": "torch.bfloat16", "max_abs_error": 0.00048828125, "metal_us": 887.8, "sdpa_us": 302.5}
+{"check": "Metal decode vs SDPA", "batch": 4, "contexts": [2048, 2017, 1986, 1955], "dtype": "torch.bfloat16", "max_abs_error": 0.00048828125, "metal_us": 1317.8, "sdpa_us": 1072.9}
+{"check": "Metal decode vs SDPA", "batch": 16, "contexts": [2048, 2017, 1986, 1955, 1924, 1893, 1862, 1831, 1800, 1769, 1738, 1707, 1676, 1645, 1614, 1583], "dtype": "torch.bfloat16", "max_abs_error": 0.0009765625, "metal_us": 4731.9, "sdpa_us": 4151.6}
+[miniserve] weights: 1.1 GB, peak with activations: 1.1 GB; KV Cache: 17 blocks x 16 tokens = 272 tokens (0.0 GB)
+ Paris. The capital of France is also
+[8 output tokens, finish_reason=length, cached=0]

@@ -1,6 +1,7 @@
 """Command line entry point for miniserve."""
 
 import sys
+import json
 from pathlib import Path
 
 import click
@@ -35,6 +36,9 @@ def _config(**kw) -> EngineConfig:
         use_cuda_graphs=kw["cuda_graphs"],
         quantization=kw["quantization"],
         decode_backend="compiled" if kw["compile"] else "eager",
+        trace_dir=kw.get("trace_dir"),
+        eagle_model=kw["eagle_model"],
+        eagle_tokens=kw["eagle_tokens"],
     )
 
 
@@ -60,7 +64,7 @@ def _common_options(fn):
         click.option("--gpu-memory-utilization", default=0.60, show_default=True),
         click.option(
             "--attention-backend",
-            type=click.Choice(["auto", "sdpa", "torch", "flash_attn"]),
+            type=click.Choice(["auto", "sdpa", "torch", "flash_attn", "metal"]),
             default="auto",
         ),
         click.option("--block-size", default=16, show_default=True),
@@ -70,6 +74,9 @@ def _common_options(fn):
             show_default=True,
         ),
         click.option("--cuda-graphs/--no-cuda-graphs", default=False),
+        click.option("--eagle-model", envvar="MINISERVE_EAGLE_MODEL",
+                     help="Compatible single-layer EAGLE-3 checkpoint."),
+        click.option("--eagle-tokens", envvar="MINISERVE_EAGLE_TOKENS", default=3),
         click.option(
             "--quantization",
             "-q",
@@ -103,6 +110,7 @@ def main():
 @click.option("--host", envvar="MINISERVE_HOST", default="127.0.0.1")
 @click.option("--port", envvar="MINISERVE_PORT", default=8000, type=int)
 @click.option("--log-level", envvar="MINISERVE_LOG_LEVEL", default="info")
+@click.option("--trace-dir", envvar="MINISERVE_TRACE_DIR", type=click.Path(file_okay=False))
 def serve(**kwargs):
     """Start the OpenAI-compatible HTTP server."""
     cfg = _config(**kwargs)
@@ -127,6 +135,34 @@ def serve(**kwargs):
         port=kwargs["port"],
         log_level=kwargs["log_level"],
     )
+
+
+@main.command()
+@click.option("--upstream", default="http://127.0.0.1:8000", show_default=True)
+@click.option("--tenants", envvar="MINISERVE_GATEWAY_TENANTS", required=True,
+              help="JSON mapping bearer keys to tenant weights.")
+@click.option("--capacity", type=click.IntRange(min=1), default=8192)
+@click.option("--refill", type=click.FloatRange(min=0), default=1024.0)
+@click.option("--concurrency", type=click.IntRange(min=1), default=4)
+@click.option("--kv-limit", type=click.FloatRange(min=0, max=1, min_open=True), default=0.9)
+@click.option("--host", default="127.0.0.1")
+@click.option("--port", type=int, default=8001)
+def gateway(upstream, tenants, capacity, refill, concurrency, kv_limit, host, port):
+    """Start the token-aware proxy in front of a private miniserve server."""
+    import uvicorn
+
+    from miniserve.api.gateway import create_gateway
+
+    try:
+        weights = {key: float(weight) for key, weight in json.loads(tenants).items()}
+        app = create_gateway(
+            upstream, weights, capacity=capacity, refill=refill,
+            concurrency=concurrency, kv_limit=kv_limit,
+        )
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise click.BadParameter("expected JSON mapping API keys to positive weights",
+                                 param_hint="--tenants") from exc
+    uvicorn.run(app, host=host, port=port)
 
 
 @main.command()

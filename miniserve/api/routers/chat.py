@@ -1,10 +1,12 @@
+from contextlib import aclosing
+
 from fastapi import APIRouter, Depends
-from fastapi.responses import StreamingResponse
 
 from miniserve.api.deps import get_engine
 from miniserve.api.errors import APIError, error_body
 from miniserve.api.routers.common import (
     created,
+    CompletionStream,
     finish_reason,
     new_id,
     sse,
@@ -20,16 +22,21 @@ from miniserve.engine.engine import AsyncEngine
 router = APIRouter()
 
 
-@router.post("/v1/chat/completions")
-async def chat_completions(
-    body: ChatCompletionRequest,
-    aeng: AsyncEngine = Depends(get_engine),
-):
-    engine = aeng.engine
-    cfg = engine.cfg
+@router.get("/v1/traces/{request_id}")
+def trace(request_id: str, aeng: AsyncEngine = Depends(get_engine)):
+    entries = aeng.engine.traces.get(request_id)
+    if entries is None:
+        raise APIError(404, "trace is unavailable")
+    return {"id": request_id, "tokens": entries}
+
+
+def prepare_chat(engine, body):
+    max_len = engine.max_model_len
 
     if body.n != 1:
         raise APIError(400, "only n=1 is supported", param="n")
+    if body.max_thinking_tokens is not None and not engine.thinking_ids:
+        raise APIError(400, "this model has no thinking token markers", param="max_thinking_tokens")
 
     messages = chat_messages_to_dicts(body.messages)
     if not messages:
@@ -45,10 +52,10 @@ async def chat_completions(
     ids = engine.tokenizer.encode(prompt)
     if not ids:
         raise APIError(400, "the prompt is empty", param="messages")
-    if len(ids) >= cfg.max_model_len:
+    if len(ids) >= max_len:
         raise APIError(
             400,
-            f"prompt is too long: {len(ids)} tokens > {cfg.max_model_len - 1} maximum",
+            f"prompt is too long: {len(ids)} tokens > {max_len - 1} maximum",
             param="messages",
             code="context_length_exceeded",
         )
@@ -57,17 +64,24 @@ async def chat_completions(
         body,
         engine.generation_defaults,
         prompt_len=len(ids),
-        max_model_len=cfg.max_model_len,
+        max_model_len=max_len,
     )
+    return ids, params
+
+
+@router.post("/v1/chat/completions")
+async def chat_completions(
+    body: ChatCompletionRequest,
+    aeng: AsyncEngine = Depends(get_engine),
+):
+    engine = aeng.engine
+    ids, params = prepare_chat(engine, body)
     rid = new_id("chatcmpl")
-    model = body.model or cfg.model
+    model = body.model or engine.cfg.model
 
     if body.stream:
         include_usage = bool(body.stream_options and body.stream_options.include_usage)
-        return StreamingResponse(
-            _stream(aeng, ids, params, rid, model, include_usage),
-            media_type="text/event-stream",
-        )
+        return CompletionStream(_stream(aeng, ids, params, rid, model, include_usage), rid)
 
     final = None
     async for out in aeng.generate(ids, params, request_id=rid):
@@ -98,32 +112,34 @@ async def _stream(aeng, ids, params, rid, model, include_usage):
     final = None
 
     try:
-        async for out in aeng.generate(ids, params, request_id=rid):
-            final = out
-            delta = out.delta
-            if not role_sent:
-                delta = {"role": "assistant", "content": delta}
-                role_sent = True
-            else:
-                if not delta:
-                    continue
-                delta = {"content": delta}
+        async with aclosing(aeng.generate(ids, params, request_id=rid)) as stream:
+            async for out in stream:
+                final = out
+                delta = out.delta
+                if not role_sent:
+                    delta = {"role": "assistant", "content": delta}
+                    role_sent = True
+                else:
+                    if not delta:
+                        continue
+                    delta = {"content": delta}
 
-            yield sse(
-                {
-                    "id": rid,
-                    "object": "chat.completion.chunk",
-                    "created": stamp,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": delta,
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-            )
+                yield sse(
+                    {
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": stamp,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+
 
         yield sse(
             {

@@ -1,5 +1,5 @@
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 from miniserve.config import EngineConfig
@@ -12,6 +12,8 @@ class ScheduledRequest:
     req: Request  # live request
     num_computed: int  # kv present before the forward pass
     num_new: int  # how many tokens this forward pass will process
+    num_draft: int = 0
+    draft_ids: list[int] = field(default_factory=list)
 
     @property
     def completes_prompt(self):
@@ -43,6 +45,7 @@ class Scheduler:
         victim = self.running.pop(idx)
         self.kv.free_request(victim)
         victim.num_computed_tokens = 0
+        victim.eagle_feature = None
         self.waiting.appendleft(victim)
         self.preemptions += 1
         return victim
@@ -70,7 +73,7 @@ class Scheduler:
                 i += 1
                 continue
 
-            while not self.kv.allocate(req, n, []):
+            while not self.kv.reserve(req, n, []):
                 # as long as it doesnt fit in our kv cache, we have an issue and we need to evict things
                 # KV RUNNING OUT OF SPACE WHEN a comes, so c gets evicted.
                 # evict the newest request; once req is the only one left it has
@@ -78,7 +81,7 @@ class Scheduler:
                 victim_idx = max(len(self.running) - 1, i)
                 victim = self.preempt(victim_idx)
                 # all the tokens that we have gone back
-                budget += plan.pop(victim.request_id, 0)
+                budget += plan.pop(victim.request_id, (0, 0))[0]
                 # something has been skipped
                 preempted = True
 
@@ -91,9 +94,22 @@ class Scheduler:
                 continue
 
             # this request is responsible for these many tokens
-            plan[req.request_id] = n
+            draft = 0
+            if n == 1 and req.eagle_feature is not None:
+                # Leave a token of budget for each existing request and never
+                # preempt one just to make room for a speculative verification.
+                draft = max(0, min(
+                    self.cfg.eagle_tokens,
+                    budget - n - (len(self.running) - i - 1),
+                    req.params.max_tokens - req.num_output_tokens - 1,
+                    self.cfg.max_model_len - req.num_tokens - 1,
+                    (len(self.kv.ref_cnt) - 1) * self.cfg.block_size - req.num_tokens - 1,
+                ))
+                while draft and not self.kv.reserve(req, n + draft, []):
+                    draft -= 1
+            plan[req.request_id] = (n + draft, draft)
 
-            budget -= n
+            budget -= n + draft
             i += 1
 
         # currently waiting request
@@ -109,7 +125,7 @@ class Scheduler:
             # how many tokens that I have - how many can i borrow from precomputed
             n = min(req.num_tokens - len(cached) * self.cfg.block_size, budget)
 
-            if not self.kv.allocate(req, n, cached):
+            if not self.kv.reserve(req, n, cached):
                 # couldnt fit this particular request, this budget based on our total token count
                 break
 
@@ -125,7 +141,7 @@ class Scheduler:
 
             self.running.append(req)
 
-            plan[req.request_id] = n
+            plan[req.request_id] = (n, 0)
             # decrease budget by n tokens
             budget -= n
 
@@ -133,12 +149,13 @@ class Scheduler:
         batch = []
         for req in self.running:
             if req.request_id in plan:
+                n, draft = plan[req.request_id]
                 batch.append(
-                    ScheduledRequest(req, req.num_computed_tokens, plan[req.request_id])
+                    ScheduledRequest(req, req.num_computed_tokens, n, draft)
                 )
 
                 # advance optimistically
-                req.num_computed_tokens += plan[req.request_id]
+                req.num_computed_tokens += n
 
         return batch
 

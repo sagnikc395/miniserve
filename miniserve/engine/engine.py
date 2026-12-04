@@ -1,10 +1,15 @@
 import asyncio
+import json
 import logging
+import os
 import queue
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
 
 import torch
 from transformers.generation.configuration_utils import GenerationConfig
@@ -13,6 +18,7 @@ from transformers.models.auto.tokenization_auto import AutoTokenizer
 from miniserve.core.kv_cache import KVCacheManager
 from miniserve.core.scheduler import Scheduler
 from miniserve.core.sequence import Request
+from miniserve.engine.reasoning import Reasoning
 from miniserve.metrics import EngineMetrics
 from miniserve.runner.model_runner import ModelRunner
 from miniserve.sampling import SamplingParams
@@ -32,6 +38,8 @@ class Output:
     num_cached_tokens: int  # prefix-cache hits, reported as usage.cached_tokens
     logprobs: list[torch.Tensor] | None = None
     error: str | None = None
+    reasoning_tokens: int | None = None
+    thinking_exit_reason: str | None = None
 
 
 # detokenize and return back the generated token IDs into text
@@ -58,10 +66,22 @@ class Detokenizer:
 
 
 class Engine:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, tokenizer=None, runner=None):
         self.cfg = cfg
-        self.tokenizer = AutoTokenizer.from_pretrained(cfg.model)
+        self.tokenizer = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(cfg.model)
         self.stop_ids = {self.tokenizer.eos_token_id}
+        vocab = self.tokenizer.get_vocab()
+        self.thinking_ids = (vocab["<think>"], vocab["</think>"]) if {
+            "<think>", "</think>"
+        } <= vocab.keys() else None
+        self.thinking_separator = (
+            self.tokenizer.encode("\n\n", add_special_tokens=False)
+            if self.thinking_ids else []
+        )
+        self.trace_dir = Path(cfg.trace_dir) if cfg.trace_dir else None
+        if self.trace_dir:
+            self.trace_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.traces: OrderedDict[str, list[dict]] = OrderedDict()
 
         # sampling defaults shipped with the model (vLLM does the same)
         self.generation_defaults = {
@@ -70,7 +90,7 @@ class Engine:
             "top_k": -1,
         }
         try:
-            gen = GenerationConfig.from_pretrained(cfg.model)
+            gen = GenerationConfig.from_pretrained(cfg.model, local_files_only=tokenizer is not None)
             # some model could have multiple stop ids, so keep them all
             eos = gen.eos_token_id
             self.stop_ids |= set(eos if isinstance(eos, list) else [eos])
@@ -85,7 +105,7 @@ class Engine:
         self.stop_ids.discard(None)
 
         # set up runner
-        self.runner = ModelRunner(cfg)
+        self.runner = runner if runner is not None else ModelRunner(cfg)
         num_blocks = self.runner.allocate_kv_cache()
         if cfg.use_cuda_graphs:
             self.runner.capture_cuda_graphs()
@@ -107,10 +127,12 @@ class Engine:
         self.num_cached_tokens = 0
         self.num_steps = 0
         self.last_step_tokens = 0
+        self.draft_tokens = 0
+        self.accepted_draft_tokens = 0
 
     @property
     def max_model_len(self) -> int:
-        return self.cfg.max_model_len
+        return min(self.cfg.max_model_len, (len(self.kv.ref_cnt) - 1) * self.cfg.block_size)
 
     def encode(self, prompt) -> list[int]:
         ids = self.tokenizer.encode(prompt) if isinstance(prompt, str) else list(prompt)
@@ -125,7 +147,23 @@ class Engine:
         ids = self.encode(prompt)
         req_id = request_id or uuid.uuid4().hex
 
-        self.requests[req_id] = req = Request(req_id, ids, params)
+        req = Request(req_id, ids, params)
+        if self.thinking_ids:
+            opening, closing = self.thinking_ids
+            # The last marker wins. Older turns can contain completed thinking.
+            phase = next(
+                ("inside" if t == opening else "before"
+                 for t in reversed(ids) if t in self.thinking_ids),
+                "before",
+            )
+            req.reasoning = Reasoning(
+                opening, closing, self.thinking_separator, params.max_thinking_tokens,
+                phase=phase,
+            )
+        elif params.max_thinking_tokens is not None:
+            raise ValueError("this model does not expose <think> and </think> token ids")
+
+        self.requests[req_id] = req
         self.scheduler.add(req)
         self.detok[req_id] = Detokenizer(self.tokenizer)
 
@@ -141,10 +179,27 @@ class Engine:
             self.num_finished += 1
             m = self.m.finished
             m["abort"] = m.get("abort", 0) + 1
+            self._save_trace(req)
         self.detok.pop(request_id, None)
 
     def has_work(self):
         return self.scheduler.has_work()
+
+    def _save_trace(self, req):
+        if req.trace is None:
+            return
+        self.traces[req.request_id] = req.trace
+        if len(self.traces) > 128:
+            self.traces.popitem(last=False)
+        if self.trace_dir:
+            path = self.trace_dir / (quote(req.request_id, safe="") + ".ndjson")
+            try:
+                with open(path, "x", encoding="utf-8",
+                          opener=lambda file, flags: os.open(file, flags, 0o600)) as handle:
+                    for entry in req.trace:
+                        handle.write(json.dumps(entry) + "\n")
+            except OSError:
+                logger.exception("failed to write trace for %s", req.request_id)
 
     @torch.inference_mode()
     def step(self):
@@ -160,14 +215,53 @@ class Engine:
         # after run(): the sampler ends in .tolist(), which forced the sync, so
         # `now` reflects real GPU completion (docs/MONITORING.md §2)
         now = time.perf_counter()
+        for i, verified in zip(sampled, tokens):
+            s = batch[i]
+            if s.num_draft:
+                accepted = len(verified) - 1
+                if not s.req.params.ignore_eos:
+                    stop = next((j for j, tok in enumerate(verified) if tok in self.stop_ids), None)
+                    if stop is not None:
+                        del verified[stop + 1:]
+                        accepted = min(accepted, stop + 1)
+                s.req.num_computed_tokens -= s.num_draft - accepted
+                self.kv.trim(s.req)
+                self.draft_tokens += s.num_draft
+                self.accepted_draft_tokens += accepted
+        for s in batch:
+            self.kv.register_full_blocks(s.req, s.req.num_computed_tokens)
 
         outputs = []
-        for row, (i, tok) in enumerate(zip(sampled, tokens)):
+        scheduled_tokens = (
+            (row, i, tok)
+            for row, (i, verified) in enumerate(zip(sampled, tokens))
+            for tok in verified
+        )
+        for row, i, tok in scheduled_tokens:
             req = batch[i].req
+            if req.finished:
+                continue
 
-            if req.params.return_logprobs:
+            reasoning = req.reasoning
+            stop_ids = () if req.params.ignore_eos else self.stop_ids
+            tok, phase, forced = (
+                reasoning.accept(tok, stop_ids) if reasoning else (tok, "before", False)
+            )
+
+            if req.params.return_logprobs or req.trace is not None:
                 lp = torch.log_softmax(logits[row].float(), dim=-1)
-                req.logprobs.append(lp.cpu())
+                if req.params.return_logprobs:
+                    req.logprobs.append(lp.cpu())
+                if req.trace is not None:
+                    probs = lp.exp()
+                    logprob, entropy = torch.stack(
+                        [lp[tok], -torch.special.xlogy(probs, probs).sum()]
+                    ).tolist()
+                    req.trace.append({
+                        "token_id": tok, "phase": phase, "forced": forced,
+                        "logprob": logprob, "entropy": entropy,
+                        "elapsed_s": now - req.arrival,
+                    })
 
             req.append_token(tok)
             n_out = req.num_output_tokens
@@ -178,13 +272,16 @@ class Engine:
                 self.m.observe_next_token(req, now)
 
             # stop conditions: EOS (unless ignored) or no token space left
-            if tok in self.stop_ids and not req.params.ignore_eos:
+            if tok in stop_ids and not forced:
                 self.scheduler.finish(req, "stop")
             elif n_out >= req.params.max_tokens or req.num_tokens >= self.max_model_len:
                 self.scheduler.finish(req, "length")
 
             delta = self.detok[req.request_id].update(req.output_ids, req.finished)
             self.num_generated_tokens += 1
+            thinking_exit = reasoning.exit_reason if reasoning else None
+            if req.finished and reasoning and reasoning.phase == "inside":
+                thinking_exit = "unterminated"
 
             # `token_ids` is the request's own output list, not a copy: copying
             # it per token is quadratic over a long response (docs/V2.md P9).
@@ -199,6 +296,8 @@ class Engine:
                 num_prompt_tokens=req.prompt_len,
                 num_cached_tokens=req.num_cached_tokens,
                 logprobs=req.logprobs if req.params.return_logprobs else None,
+                reasoning_tokens=reasoning.count if reasoning else None,
+                thinking_exit_reason=thinking_exit,
             )
             outputs.append(out)
 
@@ -206,6 +305,12 @@ class Engine:
                 self.num_finished += 1
                 self.num_cached_tokens += req.num_cached_tokens
                 self.m.observe_finish(req, now)
+                if reasoning:
+                    self.m.reasoning_tokens += reasoning.count
+                if thinking_exit:
+                    counts = self.m.thinking_exits
+                    counts[thinking_exit] = counts.get(thinking_exit, 0) + 1
+                self._save_trace(req)
                 self.requests.pop(req.request_id, None)
                 self.detok.pop(req.request_id, None)
 
@@ -235,6 +340,8 @@ class Engine:
             "kv_total_blocks": total_blocks,
             "kv_usage_ratio": used_blocks / total_blocks if total_blocks else 0.0,
             "finished_reasons": dict(self.m.finished),
+            "draft_tokens": self.draft_tokens,
+            "accepted_draft_tokens": self.accepted_draft_tokens,
         }
 
 
@@ -287,6 +394,10 @@ class AsyncEngine:
                 self._deliver_error(rid, exc)
         elif kind == "abort":
             self.engine.abort(rid)
+            self._dispatch([Output(rid, "", "", [], True, "abort", 0, 0)])
+
+    def abort(self, request_id: str):
+        self.inbox.put(("abort", request_id, None))
 
     def _deliver_error(self, rid, exc):
         stream = self.streams.get(rid)
@@ -329,8 +440,11 @@ class AsyncEngine:
             if self.engine.has_work():
                 try:
                     outputs = self.engine.step()
-                except Exception:
+                except Exception as exc:
                     logger.exception("engine step failed")
+                    for request_id in list(self.engine.requests):
+                        self.engine.abort(request_id)
+                        self._deliver_error(request_id, exc)
                     continue
                 self._dispatch(outputs)
                 continue
@@ -361,11 +475,11 @@ class AsyncEngine:
                 out = await q.get()
                 if out.error is not None:
                     raise RuntimeError(out.error)
+                finished = out.finished
                 yield out
-                if out.finished:
-                    finished = True
+                if finished:
                     break
         finally:
             self.streams.pop(rid, None)
             if not finished:
-                self.inbox.put(("abort", rid, None))
+                self.abort(rid)

@@ -34,6 +34,11 @@ class ModelRunner:
             quant=cfg.quantization,
             compile_chains=cfg.decode_backend == "compiled",
         )
+        self.eagle = None
+        if cfg.eagle_model:
+            from miniserve.model.eagle import Eagle
+
+            self.eagle = Eagle(cfg.eagle_model, self.model, cfg.dtype, self.device)
 
         # the loader's transients (checkpoint tensors in their saved dtype,
         # quantization scratch) are gone; give them back before the KV sizing
@@ -45,6 +50,8 @@ class ModelRunner:
             t.numel() * t.element_size()
             for t in [*self.model.parameters(), *self.model.buffers()]
         )
+        if self.eagle:
+            self.weight_bytes += self.eagle.bytes
 
         # get the model config
         mc = self.model.cfg
@@ -110,10 +117,15 @@ class ModelRunner:
             # measure the high water mark of weights + activations + workspace
             # for the largest packed step we will ever run
             n = cfg.max_num_batched_tokens
-            h = self.model(self.input_ids[:n], self.positions[:n])
+            result = self.model(
+                self.input_ids[:n], self.positions[:n],
+                self.eagle.layers if self.eagle else (),
+            )
+            h = result[0] if self.eagle else result
 
             # logits path sized for a full decode batch (one row per seq slot)
-            logits = self.model.logits(h[: cfg.max_num_seqs]).softmax(-1)
+            sample_rows = cfg.max_num_seqs * (1 + cfg.eagle_tokens if self.eagle else 1)
+            logits = self.model.logits(h[:sample_rows]).softmax(-1)
 
             # read the high-water mark, then drop the profiling tensors below.
             # CUDA keeps an explicit peak counter; on MPS the driver allocation
@@ -137,15 +149,11 @@ class ModelRunner:
                     peak = torch.mps.driver_allocated_memory()
                 else:
                     # CPU is a debugging path; just account for the weights.
-                    peak = sum(
-                        p.numel() * p.element_size() for p in self.model.parameters()
-                    ) + sum(
-                        b.numel() * b.element_size() for b in self.model.buffers()
-                    )
+                    peak = self.weight_bytes
                 other = 0
 
         # drop the tensors; the peak has already been recorded
-        del logits, h
+        del logits, h, result
 
         # bytes per page: K and V, every layer, block_size tokens, one KV head
         # per group, head_dim each, in the configured dtype
@@ -156,6 +164,10 @@ class ModelRunner:
             self.p,
             cfg.dtype,
         )
+        if self.eagle:
+            bytes_per_block += memory.kv_cache_bytes_per_block(
+                1, cfg.block_size, self.eagle.kv_heads, self.eagle.dim, cfg.dtype
+            )
 
         # never allocate more pages than the scheduler could ever hand out;
         # the +1 is the reserved null page 0.
@@ -175,6 +187,8 @@ class ModelRunner:
         # every layer gets one tensor shaped [2, num_blocks, block_size, Hkv, D].
         # All layers share the same page ids, so one block table serves them all.
         shape = (2, num_blocks, cfg.block_size, self.Hkv, self.p)
+        if self.eagle:
+            self.eagle.allocate(num_blocks, cfg.block_size)
         for layer in self.model.layers:
             attn = getattr(layer, "self_attn", None) or getattr(layer, "attn", None)
             if attn is not None:
@@ -221,7 +235,8 @@ class ModelRunner:
             blocks = np.asarray(s.req.block_ids, dtype=np.int32)
 
             # 1. pack together each batch into a single stream
-            ids[t : t + n] = s.req.token_ids[start : start + n]
+            live = s.req.token_ids[start : start + n]
+            ids[t : t + n] = live + s.draft_ids
             pos[t : t + n] = p
             # slot = page * bs + offset, destination of index_copy_ for each
             # new token
@@ -284,7 +299,11 @@ class ModelRunner:
             prefill_rows,
         )
 
-        if decode_rows:
+        metal_decode = (
+            self.cfg.attention_backend == "metal" and not prefill_rows
+            and self.p <= 256 and self.p % 4 == 0
+        )
+        if decode_rows and not metal_decode:
             # everything the batched decode path needs, built once per step:
             # the decode rows' page ids as one flat index, and a key-padding
             # mask over their (different) context lengths
@@ -345,7 +364,18 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run(self, batch):
-        """Run one step. Returns (sampled batch indices, their tokens, logits)."""
+        """Run one step. Returns sampled batch indices, their token lists and logits."""
+        eagle_rows = [
+            i for i, s in enumerate(batch)
+            if self.eagle and s.req.params.max_tokens > 1
+            and not (s.req.params.trace or s.req.params.return_logprobs
+                     or s.req.params.forced_token_ids or s.req.params.max_thinking_tokens is not None)
+        ]
+        for s in batch:
+            if s.num_draft:
+                self.eagle.propose(s)
+
+        aux = None
         # if every request is decoding, we can use a captured graph
         is_decode = all(s.num_new == 1 for s in batch)
 
@@ -362,13 +392,20 @@ class ModelRunner:
         else:
             T, meta, rows, sampled = self._prepare(batch)
             with set_forward_context(meta):
-                hidden = self.model(self.input_ids[:T], self.positions[:T])
+                result = self.model(self.input_ids[:T], self.positions[:T],
+                                    self.eagle.layers if eagle_rows else ())
+                if eagle_rows:
+                    hidden, aux = result
+                else:
+                    hidden = result
 
-        if not sampled:
-            # every request is mid-prompt: K/V is written, nothing to sample
-            return [], [], None
-
-        logits = self.model.logits(hidden[rows])
+        offsets, projection_rows = [], []
+        for i, row in zip(sampled, rows):
+            offsets.append(len(projection_rows))
+            projection_rows.extend(range(row - batch[i].num_draft, row + 1))
+        all_logits = self.model.logits(hidden[projection_rows]) if sampled else None
+        drafts = len(projection_rows) != len(sampled)
+        logits = all_logits[offsets] if drafts else all_logits
 
         # teacher forcing: each request may force the token at its current
         # generation index; None means sample normally
@@ -382,9 +419,34 @@ class ModelRunner:
             else:
                 forced.append(None)
 
-        tokens = sample(
-            logits,
-            params,
-            token_ids=forced if any(f is not None for f in forced) else None,
-        )
-        return sampled, tokens, logits
+        rejected = {}
+        if drafts:
+            # The drafter proposes a single token at each position. Sampling
+            # from the target and accepting only a match preserves the
+            # target distribution, including the correction on a mismatch.
+            expanded_params = [
+                p for i, p in zip(sampled, params) for _ in range(1 + batch[i].num_draft)
+            ]
+            expanded_forced = [
+                f for i, f in zip(sampled, forced) for _ in range(1 + batch[i].num_draft)
+            ]
+            predicted = sample(all_logits, expanded_params, token_ids=expanded_forced)
+            tokens = [predicted[offset] for offset in offsets]
+        else:
+            overrides = forced if any(f is not None for f in forced) else None
+            tokens = sample(logits, params, token_ids=overrides) if sampled else []
+        outputs = []
+        for i, offset, token in zip(sampled, offsets, tokens):
+            s = batch[i]
+            if not s.num_draft:
+                outputs.append([token])
+                continue
+            verified = predicted[offset:offset + s.num_draft + 1]
+            accepted = next((j for j, (draft, actual) in enumerate(zip(s.draft_ids, verified))
+                             if draft != actual), s.num_draft)
+            outputs.append(verified[:accepted + 1])
+            rejected[i] = s.num_draft - accepted
+        for i in eagle_rows:
+            start, end = meta.query_start_loc_cpu[i:i + 2]
+            self.eagle.update(batch[i], aux[start:end - rejected.get(i, 0)])
+        return sampled, outputs, logits

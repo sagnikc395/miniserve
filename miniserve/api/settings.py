@@ -21,6 +21,9 @@ class Settings:
     quantization: str = "none"
     compile: bool = False
     log_level: str = "info"
+    trace_dir: str | None = None
+    eagle_model: str | None = None
+    eagle_tokens: int = 3
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -62,4 +65,7 @@ class Settings:
             quantization=env.get("MINISERVE_QUANTIZATION", cls.quantization),
             compile=flag("MINISERVE_COMPILE", cls.compile),
             log_level=env.get("MINISERVE_LOG_LEVEL", cls.log_level),
+            trace_dir=env.get("MINISERVE_TRACE_DIR"),
+            eagle_model=env.get("MINISERVE_EAGLE_MODEL"),
+            eagle_tokens=int(env.get("MINISERVE_EAGLE_TOKENS", cls.eagle_tokens)),
         )

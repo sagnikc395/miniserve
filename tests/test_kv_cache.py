@@ -122,3 +122,18 @@ def test_caching_disabled_skips_hashing():
 
     assert kv.find_cached_prefix(req) == []
     assert kv.hash_to_block == {}
+
+
+def test_rejected_draft_page_is_released_without_publishing_its_hash():
+    kv = make_manager()
+    req = make_request("draft", [1, 2, 3, 4, 5, 6, 7, 8])
+    assert kv.reserve(req, 8, [])
+    assert kv.hash_to_block == {}
+    rejected_page = req.block_ids[-1]
+
+    req.num_computed_tokens = 4
+    del req.token_ids[4:]
+    kv.trim(req)
+    kv.register_full_blocks(req, req.num_computed_tokens)
+    assert rejected_page in kv.free
+    assert list(kv.hash_to_block.values()) == req.block_ids
