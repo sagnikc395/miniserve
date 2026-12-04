@@ -541,5 +541,6 @@ flowchart TB
 - [SDPA](https://docs.pytorch.org/docs/2.14/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
 ### Future Work
-- [Speculative Decoding](https://research.google/blog/looking-back-at-speculative-decoding/)
-- [Implementing Speculative Decoding in PyTorch](https://github.com/romsto/Speculative-Decoding)
+- ~(implemented)[Speculative Decoding](https://research.google/blog/looking-back-at-speculative-decoding/)~
+- ~(implemented)[Implementing Speculative Decoding in PyTorch](https://github.com/romsto/Speculative-Decoding)~
+- [inference time alignment with Guided Decoding](https://arxiv.org/abs/2410.09300)
