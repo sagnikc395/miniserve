@@ -9,7 +9,7 @@ The matmul is `torch.ops.aten._weight_int8pack_mm`, a kernel PyTorch ships for
 MPS, CUDA and CPU that dequantizes on the fly inside the GEMM, so the fp16
 weights are never materialised. Measured on an M4 for a 4096 x 12288 layer:
 one-token matvec 0.50 ms against 0.95 ms in fp16, and the same speed as fp16
-at 1024 tokens (docs/MODELS.md).
+at 1024 tokens.
 
 Quantization happens tensor by tensor while the checkpoint is read, so loading
 an 8B model never holds its fp16 weights in memory.

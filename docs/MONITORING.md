@@ -19,6 +19,10 @@ If Prometheus is down, serving is unaffected.
 
 ## 1. What already works
 
+Everything in this document is implemented. Sections 2-4 are kept because they
+explain *why* the metrics are shaped the way they are; read them as a
+description of the code, not a plan.
+
 `miniserve/api/routers/metrics.py` serves both endpoints today:
 
 - `GET /stats` — `Engine.stats()` as JSON, which the TUI reads.
@@ -36,14 +40,24 @@ Exported now:
 | `miniserve_preemptions_total` | `miniserve_step_batched_tokens` |
 | | `miniserve_uptime_seconds` |
 
-All carry one label, `model_name`.
+`miniserve_requests_finished_total` additionally carries `reason`
+(`stop`, `length`, `abort`, `error`); every other series above carries only
+`model_name`.
 
-That is enough for throughput, saturation and cache panels. What's missing is
-latency: nothing in `Request` records a timestamp, so there is no TTFT, no
-TPOT, no end-to-end. Two things to add, in this order:
+Two counter families appear conditionally:
 
-1. timestamps on `Request` plus six histograms in the exporter (§3, §4);
-2. the `deploy/` stack that scrapes and draws it (§5).
+| Counter | Present when |
+|---|---|
+| `miniserve_draft_tokens_total`, `miniserve_accepted_draft_tokens_total` | a drafter is loaded (`--eagle-model`) |
+| `miniserve_reasoning_tokens_total`, `miniserve_thinking_exits_total{reason}` | always, but only move for requests with `max_thinking_tokens` |
+
+`miniserve_thinking_exits_total` splits on how the thinking block ended:
+`natural` (the model emitted the closing marker), `budget` (the engine forced
+it), or `unterminated` (the request finished inside the block).
+
+On top of the counters and gauges, `miniserve/metrics.py` holds the six latency
+histograms designed in §3 and §4, rendered by `EngineMetrics.render()`. The
+`deploy/` stack that scrapes and draws all of it (§5) is in the repo.
 
 ## 2. Metric definitions
 
@@ -85,10 +99,10 @@ Where each one gets written:
   preempted request goes back onto `waiting` and is admitted again; overwriting
   the field would hide the original queueing delay and report near-zero queue
   times under load, which is exactly when you need the number.
-- **first_token / last_token** — `Engine.step`, inside the per-request loop,
-  after the `if not s.completes_prompt: continue` guard. Tokens sampled from a
-  chunked prefill that stops mid-prompt are discarded, so counting them would
-  report a TTFT that never happened. First token sets `first_token` and observes
+- **first_token / last_token** — `Engine.step`, inside the per-token loop.
+  Only rows whose prompt completes this step are sampled at all (the runner
+  skips the rest), so a chunked prefill that stops mid-prompt can never report
+  a TTFT that never happened. First token sets `first_token` and observes
   TTFT and queue time; later tokens observe ITL as `now - last_token`.
 - **on finish** — where `req.finished` is already checked, observe E2E, and TPOT
   when `len(req.output_ids) >= 2`. Skip single-token outputs instead of
@@ -99,10 +113,12 @@ Take `now = time.perf_counter()` once per step and reuse it for every request in
 the batch. They did all finish in the same forward pass, so per-request clock
 reads only add noise.
 
-If speculative decoding lands later (see `docs/SPECULATIVE_DECODING.md`),
-several tokens commit in one step sharing a timestamp, so ITL shows a mix of
-zeros and larger gaps. That's correct, not a bug — TPOT stays the comparable
-metric.
+With speculative decoding on (see
+[SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)), several tokens commit in
+one step sharing a timestamp, so ITL shows a mix of zeros and larger gaps.
+That's correct, not a bug — TPOT stays the comparable metric, and the
+acceptance rate is `miniserve_accepted_draft_tokens_total /
+miniserve_draft_tokens_total`.
 
 ## 4. Exporting histograms
 
@@ -120,8 +136,8 @@ Cumulative is the part people get wrong: an observation increments *every*
 bucket whose edge it is at or below, not just the first matching one. Get that
 backwards and `histogram_quantile` returns nonsense rather than an error.
 
-A small `miniserve/metrics.py` carries its weight here: a `Histogram` class with
-`observe()`, two bucket tuples, and the render helpers. Suggested shape:
+`miniserve/metrics.py` carries its weight here: a `Histogram` class with
+`observe()`, two bucket tuples, and the render helpers:
 
 ```
 LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60)
@@ -147,15 +163,16 @@ The engine thread updates these while FastAPI renders them from the event loop.
 No lock needed — a scrape landing mid-update reports one bucket count behind,
 which a `rate()` over a 1m window cannot even see.
 
-Two schema notes while you are in there:
+Two schema notes:
 
-- Add a `reason` label to `miniserve_requests_finished_total` (`stop`, `length`,
-  `abort`, `error`). Distinguishing a healthy finish from a truncation is worth
-  one extra label, and it needs a per-reason counter in `Engine.stats()`.
-- `miniserve_step_batched_tokens` is a gauge of the *last* step. Fine for a live
-  "is the batch full" readout, useless for a distribution, since a scrape every
-  5s sees one step in several hundred. Make it a histogram too if batch fill
-  matters; that is the one metric where the gauge actively misleads.
+- `miniserve_requests_finished_total` carries a `reason` label (`stop`,
+  `length`, `abort`, `error`), backed by a per-reason counter in
+  `EngineMetrics.finished`. Distinguishing a healthy finish from a truncation
+  is worth one extra label.
+- `miniserve_step_batched_tokens` is still a gauge of the *last* step. Fine for
+  a live "is the batch full" readout, useless for a distribution, since a scrape
+  every 5s sees one step in several hundred. Making it a histogram is the one
+  open item here; that is the one metric where the gauge actively misleads.
 
 Resist adding labels beyond `model_name` and `reason`. Every combination is a
 separate time series, and a per-request-id label would turn this into a
@@ -163,27 +180,50 @@ cardinality bomb within one benchmark run.
 
 ## 5. The deploy stack
 
-The server runs natively because it needs MPS; only Prometheus and Grafana go in
-Docker. They reach the host through `host.docker.internal`.
+The server runs natively because it needs MPS; Prometheus, Loki, promtail and
+Grafana go in Docker. They reach the host through `host.docker.internal`.
+The tree below is committed, so `docker compose -f deploy/docker-compose.yml up
+-d` is all it takes; the YAML excerpts that follow are there to explain the
+parts worth understanding.
 
 ```
 deploy/
   docker-compose.yml
   prometheus.yml
+  loki-config.yml
+  promtail.yml            # tails output/*.log into Loki
   grafana/
     provisioning/datasources/prometheus.yml
     provisioning/dashboards/miniserve.yml
     dashboards/miniserve.json
 ```
 
+Logs take the second path in: `serve` writes to a file under `output/`,
+promtail tails `/logs/*.log` (the bind-mounted `output/`) and pushes to Loki,
+and Grafana queries Loki for the two log panels.
+
 ```yaml
-# deploy/docker-compose.yml
+# deploy/docker-compose.yml (abridged)
 services:
   prometheus:
     image: prom/prometheus
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports: ["9090:9090"]
+  loki:
+    image: grafana/loki
+    volumes:
+      - ./loki-config.yml:/etc/loki/local-config.yaml:ro
+    command: -config.file=/etc/loki/local-config.yaml
+    ports: ["3100:3100"]
+  promtail:
+    image: grafana/promtail
+    volumes:
+      - ./promtail.yml:/etc/promtail/config.yml:ro
+      - ../output:/logs:ro          # the serve log lives on the host
+      - promtail-positions:/positions
+    command: -config.file=/etc/promtail/config.yml
+    depends_on: [loki]
   grafana:
     image: grafana/grafana
     environment:
@@ -193,7 +233,7 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports: ["3000:3000"]
-    depends_on: [prometheus]
+    depends_on: [prometheus, loki]
 ```
 
 ```yaml
@@ -215,6 +255,10 @@ datasources:
     type: prometheus
     url: http://prometheus:9090
     isDefault: true
+  - name: Loki
+    uid: loki
+    type: loki
+    url: http://loki:3100
 ```
 
 ```yaml
@@ -232,16 +276,20 @@ screen is worth more than the access control. Don't copy that compose file
 anywhere a network can reach it.
 
 `miniserve.json` is painful to hand-write and the schema is effectively
-undocumented. Build the panels once in the Grafana UI, export from
-**Dashboard settings → JSON Model**, and commit the result; provisioning
-reloads it on every start. vLLM's dashboard JSON is a faster starting point than
-an empty canvas — clone it and rewrite the `vllm:` prefixes to `miniserve_`.
+undocumented, so the committed one was built in the Grafana UI and exported from
+**Dashboard settings → JSON Model**; provisioning reloads it on every start. Edit
+it the same way — change panels in the UI, re-export, commit — rather than
+patching the JSON by hand. Screenshots of the result are in the
+[README](../README.md#sample-run).
 
 ## 6. Panels
 
-With no label filter yet, add a Grafana variable `model_name` from
-`label_values(miniserve_num_requests_running, model_name)` and filter every
-query on it.
+The committed dashboard defines a `model_name` variable from
+`label_values(miniserve_num_requests_running, model_name)` and every query
+filters on it. Its panels sit in four rows — **Latency**, **KV cache & batch
+load**, **Throughput** and **Logs (Loki)** — covering the table below plus
+an ITL panel, KV usage over time, used-vs-total blocks, uptime and a total
+request count.
 
 | Panel | Type | PromQL |
 |---|---|---|
@@ -260,6 +308,9 @@ query on it.
 | Step time p95 | Time series | same pattern on `miniserve_step_duration_seconds_bucket` |
 | Batch fill | Time series | `miniserve_step_batched_tokens` |
 | Preemptions | Time series | `rate(miniserve_preemptions_total[1m])` |
+| Draft acceptance | Stat | `rate(miniserve_accepted_draft_tokens_total[1m]) / rate(miniserve_draft_tokens_total[1m])` |
+| Serve logs | Logs (Loki) | `{job="miniserve"}` |
+| Completion requests | Logs (Loki) | `{job="miniserve"} |= "POST /v1/"` |
 
 Two things worth remembering:
 

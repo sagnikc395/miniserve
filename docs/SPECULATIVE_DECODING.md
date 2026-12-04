@@ -5,6 +5,32 @@ The current implementation supports single-layer EAGLE-3 through
 target-token parity, acceptance, and timing. The design notes below describe
 the original implementation plan.
 
+## As built
+
+`miniserve/model/eagle.py` holds the drafter; the runner calls it directly, so the
+`Proposer` protocol sketched in point 6 below does not exist yet and no n-gram
+proposer was written. Where the implementation differs from the plan:
+
+- **Draft length** is `--eagle-tokens` (3 by default), clamped per step by the
+  scheduler against the remaining token budget, `max_tokens`, `max_model_len` and
+  the KV pool. Speculation never preempts a running request.
+- **Acceptance** (point 5) is one `sample()` call over all verification rows with
+  each request's own parameters; a draft token is accepted only where the target's
+  own sample matches it. One path serves greedy and sampled requests and preserves
+  the target distribution, including the correction token at the first mismatch.
+- **Rollback** (point 3) is `KVCacheManager.reserve()` for pages, `trim()` for the
+  pages rejected drafts no longer need, and `register_full_blocks()` called from
+  `Engine.step` only after acceptance. `tests/test_kv_cache.py` covers the
+  prefix-cache hazard.
+- **Prefix caching and CUDA graphs are disabled** whenever `--eagle-model` is set
+  (`EngineConfig.__post_init__`): the draft pool's block hashes are not
+  lookahead-aware. Requests using a thinking budget, per-token tracing, teacher
+  forcing, or `max_tokens == 1` fall back to standard decoding.
+- **The drafter's KV** is one extra layer's worth of pages, budgeted alongside the
+  target's in `allocate_kv_cache()` and sharing the target's block tables.
+- `miniserve_draft_tokens_total` and `miniserve_accepted_draft_tokens_total` appear
+  on `/metrics` only when a drafter is loaded.
+
 Yes, and the architecture you're building is a good fit for it, as long as you leave a few seams in place now. Speculative decoding (Leviathan et al., "Fast Inference from Transformers via Speculative Decoding", ICML 2023) works by proposing k draft tokens cheaply, then running the target model once over `[last_token, d1 ... dk]` and keeping the longest accepted prefix plus one corrected token. On MPS this pays off well: decode is memory-bandwidth bound, so verifying k+1 tokens costs roughly the same as decoding 1, because the weight reads dominate.
 
 ## What already works

@@ -39,7 +39,7 @@ So the gap is: **dense KV attention is solved; paged KV attention and decode rep
 | MLX | High (rewrite) | Max Apple performance | port allocator/scheduler |
 | Core ML / MPSGraph | High | Single-stream fast path | static shapes, no paging |
 
-### 3.1 Dense KV slots + SDPA (start here)
+### 3.1 Dense KV slots + SDPA (considered, not taken)
 
 Keep the paged allocator, block tables, prefix cache, and eviction logic as *scheduler/memory-management* concepts, but give each active request a dense KV slot:
 
@@ -56,11 +56,25 @@ Cost is capacity reserved per slot:
 
 If your concurrency target fits that budget, this is the simplest correct MPS path.
 
+miniserve went the other way: the `kv_layout: "dense_slots"` switch was declared,
+never implemented, and has since been removed from `config.py`. The paged Metal
+decode kernel in §3.3 landed instead, and it costs no reserved capacity.
+
 ### 3.2 Gather pages → SDPA for prefill, not decode
 
 Prefill is O(S²) compute, so an O(S) gather/scatter is noise. Decode is O(S) memory traffic, so gathering pages every step roughly doubles KV traffic and defeats the point. Use gather for chunked prefill and prefix-cache hits; keep decode on dense slots or a custom kernel.
 
-### 3.3 Custom paged decode kernel (the real fix)
+### 3.3 Custom paged decode kernel (the real fix) — **implemented**
+
+`miniserve/attention/metal.py`, selected with `--attention-backend metal`
+(MPS only; `EngineConfig.__post_init__` rejects it elsewhere). It handles
+pure-decode steps whose head dim is at most 256 and divisible by 4, and falls
+back to the SDPA backend for mixed prefill/decode steps and everything else.
+Numerical parity against SDPA, timings and a real generation are recorded in
+[output/issues/04-metal.txt](../output/issues/04-metal.txt); reproduce with
+`uv run python -m demos.issue_demos metal`.
+
+The shape of it, which is what the rest of this section describes:
 
 Decode is `q_len=1`, so it isn't classic FlashAttention — it's a split-KV online-softmax reduction over pages.
 
@@ -73,7 +87,9 @@ PyTorch's own `sdpa_vector_2pass` (`kDecodeBlocks=32`, 256 threads per block, th
 
 Implementation options:
 
-- `torch.mps.compile_shader` to prototype at runtime.
+- `torch.mps.compile_shader` to prototype at runtime. **This is what shipped**:
+  the MSL source is a string in `metal.py`, specialised per dtype and compiled
+  once behind an `@cache`.
 - Compile a `.metal` file with `xcrun metal` and load it via `torch.mps.load_metallib(path)`.
 
 Keep SDPA for prefill. For the kernel, page sizes of 32/64 coalesce better than 16; 16 is a memory-granularity choice, not a tile choice.
@@ -112,22 +128,37 @@ Avoid:
 - `mode="reduce-overhead"` on MPS
 - Core ML as a serving engine
 
-## 5. What I'd do in miniserve
+## 5. Where miniserve ended up
 
-- **Phase 1:** Keep `attention_backend="sdpa"`. Add a `kv_layout` switch: `"dense_slots"` for MPS, `"paged"` for CUDA/custom kernel. Dense slots + batched SDPA + preallocated buffers. Benchmark decode tok/s at batch 1/8/32 and ctx 128/1k/4k.
-- **Phase 2:** Add a `"metal_paged"` decode backend using `torch.mps.compile_shader`. Validate against the `"torch"` reference path using the `forced_token_ids` / `return_logprobs` already in `SamplingParams`.
-- **Phase 3:** Fuse the pointwise chains with `torch.compile` or hand-written Metal; preallocate and bucket. Add a single-command-buffer path only if profiling shows submission gaps.
-- **Phase 4 (optional):** MLX port for max Apple perf, or a Core ML single-stream fast path.
-- Keep `use_cuda_graphs` gated to CUDA; add `decode_backend: eager | compiled | metal` instead of pretending graphs exist on MPS.
+- **Phase 1 — done, without dense slots.** `attention_backend="sdpa"` is the
+  default on anything but CPU. The page gather stayed, but it got much cheaper:
+  `index_select` instead of advanced indexing, and one gather plus one SDPA call
+  for every decode row of the step. The `kv_layout` switch was dropped rather
+  than implemented (§3.1).
+- **Phase 2 — done.** `--attention-backend metal` is a paged decode kernel built
+  with `torch.mps.compile_shader` (§3.3), validated against the SDPA and `torch`
+  reference paths.
+- **Phase 3 — partly done.** `--compile` (`decode_backend="compiled"`) hands the
+  per-layer norm + rotary chains to `torch.compile`; `_prepare` stages into numpy
+  host buffers and ships one copy per field per step; the runner's device buffers
+  are preallocated and bucketed by `pad_to`. No single-command-buffer path, and
+  no hand-written Metal outside the attention kernel.
+- **Phase 4 — not started.** No MLX port, no Core ML path.
+- `use_cuda_graphs` stays gated to CUDA, and `decode_backend` never got a
+  `"metal"` value: the Metal work lives in the attention backend instead, which
+  is where the page table is.
 
-Config shape this implies:
+Config shape as it actually is:
 
 ```python
-attention_backend: Literal["sdpa", "torch", "metal_paged"]
-kv_layout: Literal["dense_slots", "paged"]
-decode_backend: Literal["eager", "compiled", "metal"]
+attention_backend: Literal["auto", "sdpa", "torch", "flash_attn", "metal"]
+decode_backend: Literal["eager", "compiled"]
+quantization: Literal["none", "int8"]
 use_cuda_graphs: bool  # CUDA only
 ```
+
+`"flash_attn"` is accepted for compatibility and warns, then falls back to
+`"sdpa"`; there is no FlashAttention build on macOS.
 
 ## 6. Unified-memory gotchas that do matter
 
@@ -146,7 +177,20 @@ On MPS:
 
 For a learning-oriented vLLM clone, dense slots + SDPA is the honest first implementation; the paged Metal decode kernel is the piece worth building once long-context concurrency matters.
 
-You do **not** need to replace CUDA graphs or FlashAttention to make this work. TinyServe’s scheduler, paged KV cache, prefix caching, continuous batching, and chunked prefill can remain unchanged.
+---
+
+# Appendix — the original port notes (historical)
+
+What follows is the plan written while porting the single-file `serve.py` to MPS,
+kept for the reasoning. **All of it has shipped**, so read it as history, not as
+instructions: the code now lives in the `miniserve/` package, the entry point is
+`uv run main.py`, device and dtype are resolved in `miniserve/platform.py` and
+`EngineConfig.__post_init__`, and the attention backend defaults to `sdpa` rather
+than `torch`.
+
+You do **not** need to replace CUDA graphs or FlashAttention to make this work. The
+scheduler, paged KV cache, prefix caching, continuous batching, and chunked prefill
+can remain unchanged.
 
 The macOS port mainly needs four changes:
 
@@ -442,7 +486,7 @@ python3 -c \
 Then start conservatively:
 
 ```bash
-python3 serve.py generate \
+uv run main.py generate \
   --model Qwen/Qwen3-1.7B \
   --attention-backend torch \
   --no-cuda-graphs \
@@ -459,7 +503,7 @@ On a 16 GB Mac, the default 8B model is a poor first test: FP16 weights alone co
 If you encounter an isolated unsupported MPS operator, you can temporarily diagnose it with:
 
 ```bash
-PYTORCH_ENABLE_MPS_FALLBACK=1 python3 serve.py generate ...
+PYTORCH_ENABLE_MPS_FALLBACK=1 uv run main.py generate ...
 ```
 
 That may move unsupported operations to the CPU, so use it as a compatibility diagnostic rather than the permanent performance configuration. Once basic generation passes, test prefix-cache reuse, chunked prefill, and streaming independently before optimizing attention.

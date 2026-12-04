@@ -34,6 +34,8 @@ uv run main.py --help    # serve | gateway | generate | bench | attn-demo | kv-d
 | `--attention-backend` | `auto` | `sdpa`, `torch` (reference), `metal` (MPS decode), or `flash_attn` (falls back to SDPA) |
 | `--eagle-model` | unset | compatible single-layer Llama EAGLE-3 checkpoint |
 | `--eagle-tokens` | `3` | maximum draft tokens verified per request per step |
+| `--quantization` / `-q` | `none` | `int8` weight-only quantization of every Linear (`MINISERVE_QUANTIZATION`) |
+| `--compile / --no-compile` | off | `torch.compile` the per-layer norm + rotary chains (`MINISERVE_COMPILE`) |
 | `--block-size` | `16` | tokens per KV page |
 | `--prefix-caching / --no-prefix-caching` | on | reuse pages across requests sharing a prefix |
 | `--cuda-graphs / --no-cuda-graphs` | off | CUDA only, ignored elsewhere |
@@ -74,6 +76,16 @@ Clients send their bearer key to the gateway. It reserves prompt and maximum
 completion tokens, refunds the difference on usage, orders queued requests by
 weighted virtual finish time, and sheds load at `--kv-limit`. Keep the upstream
 on a private interface so clients enter through the gateway.
+
+| flag | default | what it does |
+| --- | --- | --- |
+| `--upstream` | `http://127.0.0.1:8000` | the private miniserve server to proxy |
+| `--tenants` | required | JSON map of bearer key to weight (`MINISERVE_GATEWAY_TENANTS`) |
+| `--capacity` | `8192` | per-tenant token bucket size |
+| `--refill` | `1024` | tokens added back per second |
+| `--concurrency` | `4` | requests in flight upstream at once |
+| `--kv-limit` | `0.9` | upstream `kv_cache_usage_ratio` above which new requests are shed |
+| `--host` / `--port` | `127.0.0.1` / `8001` | where the gateway listens |
 
 **generate** — one prompt, no server:
 
@@ -121,7 +133,8 @@ starts a fresh conversation, ctrl+c quits. The client needs `textual` and
 prefix caching, miniserve without it, and optionally Hugging Face `generate` as a
 static-batching baseline. Each arm loads its own engine, does a throwaway warm-up
 request so lazy kernel compilation is not timed, then measures from the moment
-requests are submitted.
+requests are submitted. A second table follows: one request at a time, which is
+the only way to separate prefill throughput from decode throughput.
 
 ```bash
 # default: 16 prompts, 64 new tokens each, both miniserve arms
@@ -144,8 +157,10 @@ uv run main.py bench --attention-backend torch --device cpu
 | `out tok/s` | generated tokens per second |
 | `tot tok/s` | prompt + generated tokens per second |
 | `p50 ttft` | median time to first token (`-` for the HF baseline, which gives no per-token timing) |
+| `p50 tpot` | median time per output token after the first |
 | `p50 / p90 lat` | end-to-end latency per request, measured from submission |
 | `cached` | share of prompt tokens served from the prefix cache |
+| `prefill t/s` / `decode t/s` | serial table only: prompt tokens per second of TTFT, and generated tokens per second after the first |
 
 The prompt set lives in `miniserve/benchmarks/prompts.py`: a deterministic mix
 of short and long instructions behind a shared system prompt, rendered through the
@@ -339,14 +354,14 @@ flowchart LR
     subgraph server["miniserve (FastAPI + engine thread, one process)"]
         subgraph apilayer["api"]
             app["create_app() + lifespan<br/>AsyncEngine on app.state"]
-            routers["Routers<br/>/v1/chat/completions, /v1/completions,<br/>/v1/models, /health, /stats, /metrics"]
+            routers["Routers<br/>/v1/chat/completions, /v1/completions,<br/>/v1/traces/{id}, /v1/models,<br/>/health, /stats, /metrics"]
             schemas["Pydantic schemas<br/>validation, SamplingParams"]
             deps["get_engine dependency<br/>errors.py APIError handlers"]
         end
 
         subgraph enginelayer["engine"]
             aeng["AsyncEngine<br/>inbox Queue, engine thread,<br/>per-request asyncio.Queue"]
-            eng["Engine.step()<br/>stop ids, token bookkeeping"]
+            eng["Engine.step()<br/>stop ids, token bookkeeping,<br/>thinking budget, per-token traces,<br/>EAGLE-3 draft acceptance"]
             detok["Detokenizer<br/>incremental, UTF-8 safe"]
             met["EngineMetrics<br/>six histograms + finish counters"]
         end
@@ -360,9 +375,9 @@ flowchart LR
             runner["ModelRunner<br/>_prepare: slot mapping, block table<br/>KV sizing, optional CUDA graphs"]
             fctx["forward_context<br/>ContextVar holding AttnMetadata"]
             model["Model (transformer.py)<br/>fused qkv, RoPE, RMSNorm,<br/>SwiGLU MLP or MoE"]
-            attn["Attention backends<br/>sdpa (batched / per-request), torch ref"]
+            attn["Attention backends<br/>sdpa (batched decode + per-request prefill),<br/>metal paged decode kernel, torch ref"]
             samp["sample()<br/>greedy, top-k, top-p, Gumbel-max"]
-            loader["loader.py + platform.py<br/>safetensors fusing, device/dtype"]
+            loader["loader.py + platform.py + quant.py<br/>safetensors fusing, device/dtype,<br/>int8 weight-only quantization"]
         end
     end
 
